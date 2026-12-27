@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Master Monitor</title>
+<style>
+  :root { color-scheme: dark; --rack: #0c0c0b; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--rack); }
+  body { display: flex; align-items: center; justify-content: center; user-select: none; -webkit-user-select: none; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="ui" aria-label="Master Monitor: medidores y controles de masterización"></canvas>
+<script>
+"use strict";
+const cv = document.getElementById("ui"), sc = cv.getContext("2d");
+const bg = document.createElement("canvas");
+let g = sc, W = 1280, H = 720, scale = 1, bgKey = "", hits = [], drag = null;
+
+const CREAM = "#e8dcc0", AMBER = "#ffab3d", RED = "#ff4b2e", GREEN = "#62e36b";
+const COND = '"Bahnschrift Condensed","DIN Condensed","Roboto Condensed","Arial Narrow",sans-serif';
+const MONO = '"Cascadia Mono","SF Mono",Menlo,Consolas,monospace';
+const BANDS = ["GRAVES", "MEDIOS", "MEDIOS ALTOS", "BRILLO"];
+const PRESETS = [["URBANO / STREAMING", -8], ["POP / MODERN", -9], ["CLUB / EDM", -7], ["MASTERING", -14]];
+const RANGE = { gain0: [-6, 6, 0], gain1: [-6, 6, 0], gain2: [-6, 6, 0], gain3: [-6, 6, 0],
+                drive: [0, 12, 0], ceiling: [-2, -0.1, -0.3], decay: [6, 60, 24], preset: [0, 3, 0] };
+
+let D = { st: -120, integ: -120, maxPeak: -120, truePeak: -120, peakL: -120, peakR: -120,
+  bands: [-120, -120, -120, -120], rel: [-60, -60, -60, -60], curve: [-4, -5, -11, -13],
+  corr: [1, 1, 1, 1], gains: [0, 0, 0, 0], width: 0, gr: 0, drive: 0, ceiling: -0.3, hard: false,
+  preset: 0, decay: 24, view: 1, tpOk: true, loudOk: false, balOk: false, monoOk: true,
+  clash: false, signal: false, scope: [], spec: [] };
+
+const needles = {}, hold = [], barPeak = [-60, -60];
+let grGlow = 0;
+
+/* ---------- Puente con C++ ---------- */
+const native = window.__JUCE__ && window.__JUCE__.backend;
+const send = (name, data) => { if (native) native.emitEvent(name, data || {}); };
+if (native) native.addEventListener("frame", f => {
+  const keep = drag && drag.id;
+  const local = keep ? read(keep) : null;
+  D = Object.assign(D, f);
+  if (keep) write(keep, local);
+});
+
+function read(id) { return id.startsWith("gain") ? D.gains[+id[4]] : D[id]; }
+function write(id, v) {
+  if (id.startsWith("gain")) D.gains[+id[4]] = v;
+  else D[id] = id === "hard" ? v > 0.5 : v;
+}
+function setParam(id, v, gesture) {
+  write(id, v);
+  if (gesture) send("begin", { id });
+  send("set", { id, value: +v });
+  if (gesture) send("end", { id });
+}
+function setView(v) { D.view = v; send("view", { value: v }); fit(); }
+function reset() {
+  send("reset"); hold.length = 0; barPeak[0] = barPeak[1] = -60;
+  D.integ = D.maxPeak = D.truePeak = -120; D.clash = false;
+}
+
+/* ---------- Primitivas ---------- */
+function box(x, y, w, h, r, fill, stroke, lw) {
+  g.beginPath(); g.roundRect(x, y, w, h, r);
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw || 1; g.stroke(); }
+}
+function vgrad(y0, y1, ...colors) {
+  const q = g.createLinearGradient(0, y0, 0, y1);
+  colors.forEach((c, i) => q.addColorStop(i / (colors.length - 1), c));
+  return q;
+}
+function text(s, x, y, size, color, align, font, weight) {
+  g.font = `${weight || 600} ${size}px ${font || COND}`;
+  g.fillStyle = color || CREAM; g.textAlign = align || "center"; g.textBaseline = "middle";
+  g.fillText(s, x, y);
+}
+function line(x1, y1, x2, y2, color, lw) {
+  g.strokeStyle = color; g.lineWidth = lw || 1;
+  g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+}
+function circle(x, y, r, fill, stroke, lw) {
+  g.beginPath(); g.arc(x, y, r, 0, 7);
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw || 1; g.stroke(); }
+}
+function radial(x, y, r0, r1, ...colors) {
+  const q = g.createRadialGradient(x, y, r0, x, y, r1);
+  colors.forEach((c, i) => q.addColorStop(i / (colors.length - 1), c));
+  return q;
+}
+function screw(x, y, r) {
+  circle(x, y, r + 2, "#0006");
+  circle(x, y, r, radial(x - r / 3, y - r / 3, 0, r * 1.6, "#9a968c", "#4a4843", "#191917"));
+  const a = ((x * 7 + y * 3) % 31) / 10;
+  for (const k of [a, a + Math.PI / 2])
+    line(x - Math.cos(k) * r * .65, y - Math.sin(k) * r * .65, x + Math.cos(k) * r * .65, y + Math.sin(k) * r * .65, "#111", 1.6);
+}
+function panel(x, y, w, h, title) {
+  box(x, y, w, h, 7, "#0000002e", "#050505", 3);
+  box(x + 2, y + 2, w - 4, h - 4, 6, null, "#ffffff17");
+  if (title) {
+    let size = 18;
+    g.font = `600 ${size}px ${COND}`;
+    while (size > 11 && g.measureText(title).width > w - 24) g.font = `600 ${--size}px ${COND}`;
+    text(title, x + w / 2, y + 22, size);
+    const tw = Math.min(g.measureText(title).width / 2 + 12, w / 2 - 14);
+    line(x + 14, y + 22, x + w / 2 - tw, y + 22, "#e8dcc066");
+    line(x + w / 2 + tw, y + 22, x + w - 14, y + 22, "#e8dcc066");
+  }
+}
+function plate(x, y, w, h) {
+  box(x, y, w, h, 8, vgrad(y, y + h, "#3b3a36", "#22221f", "#2b2a27"), "#070707", 2);
+  for (const [a, b] of [[x + 10, y + 10], [x + w - 10, y + 10], [x + 10, y + h - 10], [x + w - 10, y + h - 10]]) screw(a, b, 4);
+}
+function jewel(x, y, r, color, on) {
+  circle(x, y, r + 3, vgrad(y - r, y + r, "#b5ae9c", "#35332e"));
+  g.save();
+  if (on) { g.shadowColor = color; g.shadowBlur = r * 2.2; }
+  circle(x, y, r, on ? radial(x - r * .3, y - r * .3, 0, r * 1.2, "#fff8e0", color, color) : radial(x - r * .3, y - r * .3, 0, r * 1.2, "#6a655a", "#24221d"));
+  g.restore();
+  circle(x - r * .3, y - r * .35, r * .22, "#ffffff88");
+}
+function digital(x, y, w, h, value, unit) {
+  box(x, y, w, h, 4, "#140804", "#6b665b", 2);
+  g.save(); g.shadowColor = "#ff6a1a"; g.shadowBlur = 9;
+  text((value <= -100 ? "--.-" : value.toFixed(1)) + " " + unit, x + w / 2, y + h / 2 + 1, h * .65, "#ff9240", "center", MONO, 700);
+  g.restore();
+}
+
+/* ---------- Controles ---------- */
+function knob(id, x, y, r, big) {
+  const [min, max] = RANGE[id], v = read(id), a = (-135 + 270 * (v - min) / (max - min)) * Math.PI / 180;
+  for (let i = 0; i <= 12; i++) {
+    const t = (-135 + 22.5 * i) * Math.PI / 180;
+    line(x + Math.sin(t) * (r + 4), y - Math.cos(t) * (r + 4), x + Math.sin(t) * (r + 8), y - Math.cos(t) * (r + 8), "#e8dcc099");
+  }
+  g.save(); g.shadowColor = "#000c"; g.shadowBlur = 9; g.shadowOffsetY = 5;
+  circle(x, y, r, vgrad(y - r, y + r, "#4a4945", "#121211"));
+  g.restore();
+  const teeth = big ? 36 : 24;
+  for (let i = 0; i < teeth; i++) {
+    const t = a + i * 2 * Math.PI / teeth;
+    line(x + Math.sin(t) * r * .78, y - Math.cos(t) * r * .78, x + Math.sin(t) * r * .97, y - Math.cos(t) * r * .97, "#ffffff1c", 2);
+  }
+  circle(x, y, r * .68, radial(x - r * .25, y - r * .3, 0, r, "#5b5953", "#1b1b19"), "#000");
+  line(x + Math.sin(a) * r * .2, y - Math.cos(a) * r * .2, x + Math.sin(a) * r * .9, y - Math.cos(a) * r * .9, "#f5ecd5", big ? 4 : 2.5);
+  hits.push({ x: x - r - 6, y: y - r - 6, w: 2 * r + 12, h: 2 * r + 12, id });
+}
+function gainKnob(i, x, y) {
+  text("0", x, y - 34, 12);
+  [["-2", -30, -23], ["+2", 30, -23], ["-4", -37, 0], ["+4", 37, 0], ["-6", -29, 24], ["+6", 29, 24]].forEach(l => text(l[0], x + l[1], y + l[2], 12));
+  knob("gain" + i, x, y, 19);
+  const v = D.gains[i];
+  text(`GAIN ${v > 0 ? "+" : ""}${v.toFixed(1)}`, x, y + 37, 12);
+}
+function toggle(x, y, up, horizontal) {
+  circle(x, y, 14, vgrad(y - 14, y + 14, "#bbb5a6", "#4b4943"), "#111", 2);
+  circle(x, y, 8, "#222220");
+  const dx = horizontal ? (up ? 13 : -13) : 0, dy = horizontal ? 0 : (up ? -16 : 14);
+  g.lineCap = "round";
+  line(x, y, x + dx, y + dy, "#a9a497", 8);
+  line(x - 1, y - 1, x + dx - 1, y + dy - 1, "#f4efe0", 3);
+  g.lineCap = "butt";
+  circle(x + dx, y + dy, 6, radial(x + dx - 2, y + dy - 2, 0, 8, "#fff", "#77736a"));
+}
+function chicken(x, y) {
+  const p = PRESETS[D.preset], a = (-60 + D.preset * 40) * Math.PI / 180;
+  text(p[0], x, y - 52, 13); text(`(${p[1]} LUFS)`, x, y - 38, 12);
+  for (let i = 0; i < 9; i++) {
+    const t = (-135 + i * 33.75) * Math.PI / 180;
+    line(x + Math.sin(t) * 33, y - Math.cos(t) * 33, x + Math.sin(t) * 38, y - Math.cos(t) * 38, CREAM);
+  }
+  circle(x, y, 27, radial(x - 8, y - 8, 0, 32, "#4c4a45", "#111"), "#000", 2);
+  g.save(); g.translate(x, y); g.rotate(a);
+  g.shadowColor = "#000b"; g.shadowBlur = 8;
+  g.fillStyle = vgrad(-30, 25, "#3a3935", "#151514");
+  g.beginPath(); g.moveTo(0, -36); g.lineTo(9, -6); g.lineTo(13, 18); g.quadraticCurveTo(0, 28, -13, 18); g.lineTo(-9, -6); g.closePath(); g.fill();
+  line(0, -32, 0, 8, "#f0e6cc", 2.5);
+  g.restore();
+  hits.push({ x: x - 70, y: y - 60, w: 140, h: 100, click: () => setParam("preset", (D.preset + 1) % 4, true) });
+}
+
+/* ---------- Medidores ---------- */
+function ease(key, target, k) {
+  needles[key] = needles[key] === undefined ? target : needles[key] + (target - needles[key]) * (k || .22);
+  return needles[key];
+}
+function lufsMeter(x, y, w, h, value, label, key) {
+  plate(x, y, w, h + 38);
+  box(x + 14, y + 12, w - 28, h - 24, 14, "#080807", "#55524a", 3);
+  box(x + 20, y + 18, w - 40, h - 36, 9, radial(x + w / 2, y + h, 10, w * .75, "#fff2c4", "#f2d491", "#b98e4c"));
+  const cx = x + w / 2, cy = y + h + 14, r = h - 24;
+  const ang = v => (-29 + 58 * Math.pow(Math.min(1, Math.max(0, (v + 30) / 30)), 1.8)) * Math.PI / 180;
+  const pt = (v, d) => [cx + Math.sin(ang(v)) * d, cy - Math.cos(ang(v)) * d];
+  g.save(); g.beginPath(); g.rect(x + 20, y + 18, w - 40, h - 36); g.clip();
+  const target = PRESETS[D.preset][1];
+  g.lineWidth = 3; g.strokeStyle = "#2b2116";
+  g.beginPath(); g.arc(cx, cy, r, ang(-30) - Math.PI / 2, ang(target + 2) - Math.PI / 2); g.stroke();
+  g.strokeStyle = "#b32c12";
+  g.beginPath(); g.arc(cx, cy, r, ang(target + 2) - Math.PI / 2, ang(0) - Math.PI / 2); g.stroke();
+  for (const v of [-30, -18, -14, -11, -9, -6, -3, 0]) {
+    line(...pt(v, r - 6), ...pt(v, r + 3), v > target + 2 ? "#b32c12" : "#2b2116", 1.5);
+    text(String(v), ...pt(v, r + 13), 11, v > target + 2 ? "#b32c12" : "#2b2116");
+  }
+  line(...pt(target, r - 12), ...pt(target, r), "#1d7a2b", 4);
+  text(label, cx, y + h - 46, 13, "#2b2116");
+  g.shadowColor = "#0007"; g.shadowBlur = 4; g.shadowOffsetX = 3;
+  line(cx, cy, ...pt(ease(key, Math.max(-30, value), .14), r + 4), "#14100b", 2);
+  g.restore();
+  digital(x + 36, y + h - 3, w - 72, 32, value, "LUFS");
+}
+function segBar(x, y, w, h, db, ch) {
+  box(x - 8, y - 10, w + 16, h + 20, 8, "#1b1b19", "#5a574f", 2);
+  box(x, y, w, h, 3, "#0b0704");
+  barPeak[ch] = Math.max(db, barPeak[ch] - .6);
+  const n = Math.floor(h / 6);
+  for (let i = 0; i < n; i++) {
+    const level = -48 + 48 * (i + 1) / n, on = barPeak[ch] >= level;
+    g.fillStyle = on ? (level > -1 ? RED : level > -12 ? "#ffd58a" : AMBER) : "#ffab3d17";
+    g.fillRect(x + 4, y + h - (i + 1) * 6 + 1, w - 8, 4);
+  }
+}
+function peakBox(x, y, w, label, value, unit, alarm) {
+  plate(x, y, w, 72);
+  text(label, x + 22, y + 15, 14, CREAM, "left");
+  digital(x + 16, y + 28, w - 64, 34, value, unit);
+  jewel(x + w - 26, y + 45, 8, alarm ? RED : AMBER, value > -100 && (alarm || value > -1));
+}
+function loudnessPanel(x, y, h) {
+  panel(x, y, 444, h, "LOUDNESS & PICOS");
+  lufsMeter(x + 16, y + 40, 202, 162, D.st, "SHORT-TERM (3s)", "st");
+  lufsMeter(x + 226, y + 40, 202, 162, D.integ, "INTEGRADO", "in");
+  const by = y + 262, bh = h - 290;
+  segBar(x + 34, by, 30, bh, D.peakL, 0);
+  segBar(x + 380, by, 30, bh, D.peakR, 1);
+  const gap = (bh - 144) / 3;
+  peakBox(x + 92, by + gap, 260, "MAX PEAK:", D.maxPeak, "dB", D.maxPeak > D.ceiling + .05);
+  peakBox(x + 92, by + gap * 2 + 72, 260, "TRUE PEAK:", D.truePeak, "dBTP", !D.tpOk);
+}
+
+function tonalPanel() {
+  panel(500, 188, 478, 232, "BALANCE TONAL (4 BANDAS)");
+  plate(510, 224, 458, 190);
+  for (let i = 0; i < 4; i++) {
+    const x = 570 + i * 112;
+    text(BANDS[i], x, 236, 14);
+    box(x - 24, 248, 48, 66, 5, "#050505", "#77736a", 2);
+    const map = d => Math.min(1, Math.max(0, (d + 24) / 24)), level = ease("b" + i, map(D.rel[i]), .2);
+    for (let s = 0; s < 11; s++) {
+      const on = D.signal && s / 11 < level;
+      const c = s < 4 ? GREEN : s < 7 ? "#ffd04a" : AMBER;
+      g.globalAlpha = on ? 1 : .12; box(x - 17, 306 - s * 5.4, 34, 3.6, 1, c); g.globalAlpha = 1;
+    }
+    box(x - 21, 250, 42, 26, 4, "#ffffff0d");
+    const top = 310 - map(D.curve[i] + 3) * 59, bot = 310 - map(D.curve[i] - 3) * 59;
+    for (const s of [-1, 1]) {
+      const bx = x + s * 33;
+      line(bx, top, bx, bot, CREAM, 1.5); line(bx, top, bx - s * 7, top, CREAM, 1.5); line(bx, bot, bx - s * 7, bot, CREAM, 1.5);
+    }
+    gainKnob(i, x, 362);
+  }
+}
+function corrMeter(i, x, y) {
+  const c = D.corr[i];
+  text(BANDS[i], x + 48, y - 9, 13);
+  jewel(x + 102, y - 9, 5, c < 0 ? RED : c < .2 ? AMBER : GREEN, true);
+  box(x, y + 2, 114, 55, 4, radial(x + 57, y + 55, 4, 80, "#fff0c2", "#d8b776"), "#55524a", 3);
+  const cx = x + 57, cy = y + 66, pt = (v, r) => [cx + Math.sin(v * .85) * r, cy - Math.cos(v * .85) * r];
+  g.strokeStyle = "#2b2116"; g.lineWidth = 1.5;
+  g.beginPath(); g.arc(cx, cy, 50, -.85 - Math.PI / 2, .85 - Math.PI / 2); g.stroke();
+  for (let v = -1; v <= 1; v += .25) line(...pt(v, 47), ...pt(v, 53), v < .2 ? "#b32c12" : "#1d7a2b", 1.5);
+  text("-1", x + 11, y + 14, 11, "#2b2116"); text("0", cx, y + 9, 11, "#2b2116"); text("+1", x + 103, y + 14, 11, "#2b2116");
+  text(c.toFixed(2), cx, y + 41, 12, "#2b2116", "center", MONO);
+  g.save(); g.beginPath(); g.rect(x, y + 2, 114, 55); g.clip();
+  line(cx, cy, ...pt(ease("c" + i, c), 54), "#14100b", 1.6);
+  g.restore();
+}
+function stereoPanel() {
+  panel(500, 424, 478, 244, "CAMPO ESTÉREO & FASE");
+  const cx = 605, cy = 558, r = 88;
+  plate(cx - 98, cy - 100, 196, 204);
+  circle(cx, cy, r + 4, "#050505", "#8a857a", 3);
+  circle(cx, cy, r, radial(cx, cy, 0, r, "#12431f", "#06180b"));
+  g.save(); g.beginPath(); g.arc(cx, cy, r - 2, 0, 7); g.clip();
+  for (const q of [.33, .66, 1]) circle(cx, cy, r * q, null, "#62e36b2e");
+  line(cx - r, cy, cx + r, cy, "#62e36b33"); line(cx, cy - r, cx, cy + r, "#62e36b33");
+  line(cx - 62, cy - 62, cx + 62, cy + 62, "#62e36b1c"); line(cx + 62, cy - 62, cx - 62, cy + 62, "#62e36b1c");
+  g.globalCompositeOperation = "lighter"; g.strokeStyle = "#7dff8a66"; g.lineWidth = 1;
+  g.beginPath();
+  for (let i = 0; i < D.scope.length; i += 2) {
+    const l = D.scope[i], rr = D.scope[i + 1];
+    const x = cx + (rr - l) * .707 * r * .95, y = cy - (l + rr) * .707 * r * .95;
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  }
+  g.stroke(); g.restore();
+  text("L", cx - r + 14, cy - 10, 12, "#8fe89a"); text("R", cx + r - 14, cy - 10, 12, "#8fe89a");
+  corrMeter(0, 718, 468); corrMeter(1, 846, 468); corrMeter(2, 718, 548); corrMeter(3, 846, 548);
+  box(760, 626, 160, 24, 5, "#1b1b19", "#5a574f");
+  text(`ANCHO ESTÉREO: ${Math.round(D.width)}%`, 840, 639, 14);
+}
+function precisionPanel() {
+  panel(500, 188, 478, 480, "LECTURAS DE PRECISIÓN");
+  const big = [["SHORT-TERM", D.st, "LUFS"], ["INTEGRADO", D.integ, "LUFS"], ["TRUE PEAK", D.truePeak, "dBTP"],
+    ["PLR (PICO − LOUDNESS)", D.integ > -100 && D.truePeak > -100 ? D.truePeak - D.integ : -120, "LU"],
+    ["OBJETIVO − INTEGRADO", D.integ > -100 ? PRESETS[D.preset][1] - D.integ : -120, "LU"], ["REDUCCIÓN / CLIP", D.gr, "dB"]];
+  big.forEach((b, i) => {
+    const x = 516 + (i % 2) * 228, y = 228 + Math.floor(i / 2) * 64;
+    text(b[0], x, y, 13, CREAM, "left"); digital(x, y + 10, 218, 40, b[1], b[2]);
+  });
+  ["BANDA", "NIVEL dBFS", "VS. CURVA", "CORRELACIÓN"].forEach((h, i) => text(h, 560 + i * 120, 430, 13, "#e8dcc099"));
+  for (let i = 0; i < 4; i++) {
+    const y = 454 + i * 24, d = D.rel[i] - D.curve[i];
+    text(BANDS[i], 560, y, 15);
+    text(D.bands[i] <= -100 ? "--" : D.bands[i].toFixed(1), 680, y, 17, AMBER, "center", MONO);
+    text(D.signal ? (d > 0 ? "+" : "") + d.toFixed(1) + " dB" : "--", 800, y, 17, Math.abs(d) > 3 ? RED : GREEN, "center", MONO);
+    text(D.corr[i].toFixed(2), 920, y, 17, D.corr[i] < .2 ? RED : GREEN, "center", MONO);
+    text(BANDS[i], 570 + i * 112, 556, 12); gainKnob(i, 570 + i * 112, 606);
+  }
+}
+const fx = f => 540 + 420 * Math.log10(f / 20) / 3;
+const fy = db => 236 + 286 * Math.min(1, Math.max(0, -db / 84));
+function spectrumPanel() {
+  panel(500, 188, 478, 480, "ESPECTRO (4.5 dB/oct)");
+  box(510, 226, 458, 320, 8, "#07120f", "#77736a", 3);
+  for (const f of [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]) {
+    line(fx(f), 236, fx(f), 522, "#9fd8b822");
+    text(f < 1000 ? String(f) : f / 1000 + "k", fx(f), 534, 11, "#9fd8b8");
+  }
+  for (let db = 0; db >= -84; db -= 12) { line(540, fy(db), 960, fy(db), "#9fd8b822"); text(String(db), 527, fy(db), 11, "#9fd8b8"); }
+  for (const f of [150, 1500, 5000]) line(fx(f), 236, fx(f), 522, "#ffab3d44");
+  if (D.spec.length) {
+    const n = D.spec.length;
+    const ys = D.spec.map((v, i) => {
+      const f = 20 * Math.pow(1000, i / (n - 1)), t = v + 4.5 * Math.log2(f / 1000);
+      hold[i] = Math.max(t, hold[i] === undefined ? -120 : hold[i] - .03);
+      return fy(t);
+    });
+    const X = i => 540 + 420 * i / (n - 1);
+    g.beginPath(); g.moveTo(540, 522); ys.forEach((y, i) => g.lineTo(X(i), y)); g.lineTo(960, 522); g.closePath();
+    g.fillStyle = vgrad(236, 522, "#ffcf6acc", "#3fae7a66", "#10403020"); g.fill();
+    g.beginPath(); ys.forEach((y, i) => i ? g.lineTo(X(i), y) : g.moveTo(X(i), y));
+    g.strokeStyle = "#ffe3a3"; g.lineWidth = 1.5; g.stroke();
+    g.beginPath(); hold.forEach((v, i) => i ? g.lineTo(X(i), fy(v)) : g.moveTo(X(i), fy(v)));
+    g.strokeStyle = "#ffffff88"; g.lineWidth = 1; g.stroke();
+  }
+  for (let i = 0; i < 4; i++) { text(BANDS[i], 562 + i * 98, 564, 12); gainKnob(i, 562 + i * 98, 610); }
+  text("CAÍDA", 938, 570, 12); knob("decay", 938, 604, 15);
+  text(`${Math.round(D.decay)} dB/s`, 938, 640, 12);
+}
+function clipperPanel() {
+  panel(982, 188, 246, 232, "ANALOG SATURATION CLIPPER");
+  plate(992, 224, 226, 190);
+  knob("drive", 1052, 278, 32, true);
+  text("DRIVE / SAT", 1052, 328, 14); text(`+${D.drive.toFixed(1)} dB`, 1052, 343, 12, AMBER);
+  text("dB", 1158, 242, 13); knob("ceiling", 1158, 282, 20);
+  text("-2.0", 1128, 312, 11); text("-0.1", 1190, 312, 11);
+  text("CEILING", 1158, 328, 14); text(D.ceiling.toFixed(1), 1158, 343, 12, AMBER);
+  text("CLIP", 1052, 362, 13); text("SOFT", 1016, 386, 13); text("HARD", 1092, 386, 13);
+  toggle(1054, 386, D.hard, true);
+  hits.push({ x: 1000, y: 354, w: 112, h: 50, click: () => setParam("hard", D.hard ? 0 : 1, true) });
+  grGlow = Math.max(D.gr > .1 ? 1 : 0, grGlow - .08);
+  jewel(1158, 376, 12, D.gr > 3 ? RED : AMBER, grGlow > 0);
+  text(`GR / CLIP ${D.gr.toFixed(1)}`, 1158, 403, 12);
+}
+const ALERTS = [["TRUE PEAK OK", "tpOk"], ["LOUDNESS OBJETIVO", "loudOk"], ["BALANCE TONAL", "balOk"],
+                ["CORRELACIÓN MONO", "monoOk"], ["CHOQUE FREQ / FASE", "clash"]];
+function alertColor(key) {
+  if (key === "clash") return D.clash ? RED : GREEN;
+  if (D[key]) return GREEN;
+  return key === "tpOk" || key === "monoOk" ? RED : AMBER;
+}
+function alertsPanel() {
+  panel(982, 424, 246, 244, "AVISOS & ALERTAS");
+  ALERTS.forEach((a, i) => {
+    const y = 472 + i * 40;
+    jewel(1008, y, 10, alertColor(a[1]), D.signal);
+    text(a[0], 1030, y, 15, CREAM, "left");
+  });
+}
+function header() {
+  const mini = D.view === 0;
+  plate(52, 20, mini ? 496 : 1176, mini ? 160 : 156);
+  text("MASTER MONITOR", mini ? 76 : 102, mini ? 46 : 92, mini ? 30 : 36, CREAM, "left", COND, 700);
+  text("AUDIO ANALYZER / MASTERING METER", mini ? 76 : 102, mini ? 68 : 124, mini ? 13 : 16, CREAM, "left");
+  ["MINIMAL", "ESTÁNDAR", "PRECISIÓN", "ESPECTRO"].forEach((name, i) => {
+    const x = mini ? 100 + i * 70 : 534 + i * 73, y = mini ? 150 : 130;
+    jewel(x, y - 56, 5, AMBER, D.view === i);
+    text(name, x, y - 36, 13);
+    toggle(x, y, D.view === i);
+    hits.push({ x: x - 33, y: y - 62, w: 66, h: 80, click: () => setView(i) });
+  });
+  chicken(mini ? 420 : 902, 128);
+  const rx = mini ? 510 : 1100, ry = 128;
+  text("RESET", rx, ry - 36, 14);
+  circle(rx, ry, 23, vgrad(ry - 23, ry + 23, "#e6cf98", "#5d4a24"), "#111", 2);
+  circle(rx, ry, 16, radial(rx - 5, ry - 6, 0, 20, "#ff8a70", "#c62d18", "#5e0f06"));
+  hits.push({ x: rx - 26, y: ry - 26, w: 52, h: 52, click: reset });
+}
+
+/* ---------- Fondo, dibujo e interacción ---------- */
+function paintBackground() {
+  g.fillStyle = vgrad(0, H, "#2c2b28", "#191917", "#222220"); g.fillRect(0, 0, W, H);
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 2600; i++) {
+    const y = rnd() * H, x = rnd() * W;
+    line(x, y, x + 30 + rnd() * 220, y, rnd() > .5 ? "#ffffff09" : "#00000018");
+  }
+  for (const x of [0, W - 42]) {
+    g.fillStyle = "#0000003a"; g.fillRect(x, 0, 42, H); line(x ? x : 42, 0, x ? x : 42, H, "#000", 2);
+    for (const y of [68, H - 68]) { box(x + 8, y - 11, 27, 22, 11, "#030303", "#57544d"); }
+  }
+}
+function fit() {
+  W = D.view === 0 ? 600 : 1280;
+  scale = Math.min(innerWidth / W, innerHeight / H);
+  const dpr = window.devicePixelRatio || 1;
+  cv.style.width = W * scale + "px"; cv.style.height = H * scale + "px";
+  const pw = Math.round(W * scale * dpr), ph = Math.round(H * scale * dpr), key = pw + "x" + ph + ":" + D.view;
+  if (key === bgKey) return;
+  bgKey = key; cv.width = bg.width = pw; cv.height = bg.height = ph;
+  g = bg.getContext("2d"); g.setTransform(pw / W, 0, 0, ph / H, 0, 0); paintBackground(); g = sc;
+}
+function draw() {
+  fit();
+  g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(bg, 0, 0);
+  g.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+  hits = [];
+  header();
+  if (D.view === 0) {
+    loudnessPanel(78, 190, 420);
+    panel(52, 618, 496, 88);
+    ["TRUE PEAK", "LOUDNESS", "BALANCE", "MONO", "CHOQUE"].forEach((n, i) => {
+      const x = 101 + i * 99.5;
+      jewel(x, 648, 10, alertColor(ALERTS[i][1]), D.signal); text(n, x, 682, 13);
+    });
+  } else {
+    loudnessPanel(52, 188, 480);
+    if (D.view === 2) precisionPanel();
+    else if (D.view === 3) spectrumPanel();
+    else { tonalPanel(); stereoPanel(); }
+    clipperPanel(); alertsPanel();
+  }
+  requestAnimationFrame(draw);
+}
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale };
+}
+const hitAt = p => hits.find(h => p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h);
+const clamp = (id, v) => Math.min(RANGE[id][1], Math.max(RANGE[id][0], Math.round(v * 10) / 10));
+cv.addEventListener("pointerdown", e => {
+  const h = hitAt(pos(e));
+  if (!h || e.button !== 0) return;
+  if (h.click) return h.click();
+  cv.setPointerCapture(e.pointerId);
+  drag = { id: h.id, y: e.clientY, value: read(h.id) };
+  send("begin", { id: h.id });
+});
+cv.addEventListener("pointermove", e => {
+  if (!drag) { const h = hitAt(pos(e)); cv.style.cursor = h ? (h.click ? "pointer" : "ns-resize") : "default"; return; }
+  const [min, max] = RANGE[drag.id];
+  drag.value = Math.min(max, Math.max(min, drag.value + (drag.y - e.clientY) * (max - min) / (e.shiftKey ? 900 : 180)));
+  drag.y = e.clientY;
+  setParam(drag.id, clamp(drag.id, drag.value));
+});
+const release = () => { if (drag) send("end", { id: drag.id }); drag = null; };
+cv.addEventListener("pointerup", release);
+cv.addEventListener("pointercancel", release);
+cv.addEventListener("dblclick", e => { const h = hitAt(pos(e)); if (h && h.id) setParam(h.id, RANGE[h.id][2], true); });
+cv.addEventListener("wheel", e => {
+  const h = hitAt(pos(e));
+  if (!h || !h.id || !e.deltaY) return;
+  e.preventDefault();
+  const step = h.id === "decay" ? 1 : e.shiftKey ? .1 : .5;
+  setParam(h.id, clamp(h.id, read(h.id) - Math.sign(e.deltaY) * (h.id === "ceiling" ? .1 : step)), true);
+}, { passive: false });
+addEventListener("contextmenu", e => e.preventDefault());
+
+/* ---------- Demostración al abrir el archivo en un navegador ---------- */
+if (!native) {
+  D.view = Number(location.hash.slice(1) || 1);
+  Object.assign(D, { st: -8.2, integ: -8.5, maxPeak: -0.3, truePeak: -0.1, peakL: -3, peakR: -4, signal: true,
+    bands: [-14, -16, -22, -24], rel: [-4, -6, -11, -12.5], corr: [.92, .71, .55, .12], width: 112, gr: 1.4,
+    loudOk: true, balOk: false, clash: true });
+  for (let i = 0; i < 384; i++) { const n = k => (Math.sin(k * 12.9898) * 43758.5453) % 1, m = (n(i + 1) + n(i + 7)) * .28, s = n(i + 3) * .09; D.scope.push(m + s, m - s); }
+  D.spec = Array.from({ length: 240 }, (_, i) => -18 - i * .12 + Math.sin(i * .31) * 4 + Math.sin(i * .07) * 3);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+name: Build Master Monitor
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install WebView2 SDK
+        shell: pwsh
+        run: nuget install Microsoft.Web.WebView2 -Version 1.0.3485.44 -OutputDirectory "$env:GITHUB_WORKSPACE/packages" -Source https://api.nuget.org/v3/index.json
+
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build -A x64 -DJUCE_WEBVIEW2_PACKAGE_LOCATION="$env:GITHUB_WORKSPACE/packages"
+
+      - name: Build
+        run: cmake --build build --config Release --target MasterMonitor_VST3 --parallel 4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MasterMonitor-Windows-VST3
+          path: build/MasterMonitor_artefacts/Release/VST3/
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (universal arm64 + x86_64)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 3
+
+      - name: Sign (ad-hoc) and package
+        run: |
+          OUT=build/MasterMonitor_artefacts/Release
+          codesign --force --deep -s - "$OUT/VST3/Master Monitor Analog Edition.vst3"
+          codesign --force --deep -s - "$OUT/AU/Master Monitor Analog Edition.component"
+          ditto -c -k --keepParent "$OUT/VST3/Master Monitor Analog Edition.vst3" MasterMonitor-macOS-VST3.zip
+          ditto -c -k --keepParent "$OUT/AU/Master Monitor Analog Edition.component" MasterMonitor-macOS-AU.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MasterMonitor-macOS
+          path: MasterMonitor-macOS-*.zip
+          if-no-files-found: error
